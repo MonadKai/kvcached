@@ -1200,6 +1200,11 @@ class GPUModelRunnerPatch(VersionAwarePatch, BasePatch):
 
         def _patched_alloc_kv(self, kv_cache_config, *args: Any, **kwargs: Any):
             if enable_kvcached():
+                # Stash for the reshape patch: vLLM >=0.21.0 dropped
+                # kv_cache_config from _reshape_kv_cache_tensors' signature, but
+                # _allocate_kv_cache_tensors is always called immediately before
+                # _reshape_kv_cache_tensors in the same initialize flow.
+                self._kvcached_kv_cache_config = kv_cache_config
                 return self._allocate_kv_cache_from_kvcached(kv_cache_config)
             return original_method(self, kv_cache_config, *args, **kwargs)
 
@@ -1264,12 +1269,26 @@ class GPUModelRunnerPatch(VersionAwarePatch, BasePatch):
         if self._is_already_patched(original_method, "reshape_kv_cache_tensors"):
             return True
 
-        def _patched_reshape_kv(self, kv_cache_config, kv_cache_raw_tensors, *args: Any, **kwargs: Any):
+        def _patched_reshape_kv(self, *args: Any, **kwargs: Any):
             if enable_kvcached():
+                # Signature drift across vLLM versions:
+                #   <0.21:  _reshape_kv_cache_tensors(kv_cache_config, kv_cache_raw_tensors)
+                #   >=0.21: _reshape_kv_cache_tensors(kv_cache_raw_tensors, kernel_block_sizes)
+                # Detect which, and recover kv_cache_config (needed for layer
+                # ordering) from the positional arg or the value stashed by the
+                # allocate patch (falling back to the runner instance).
+                if args and hasattr(args[0], "kv_cache_groups"):
+                    kv_cache_config = args[0]
+                    kv_cache_raw_tensors = args[1]
+                else:
+                    kv_cache_config = getattr(
+                        self, "_kvcached_kv_cache_config", None
+                    ) or getattr(self, "kv_cache_config", None)
+                    kv_cache_raw_tensors = args[0]
                 return self._reshape_kv_cache_tensors_from_kvcached(
-                    kv_cache_config, kv_cache_raw_tensors, *args, **kwargs
+                    kv_cache_config, kv_cache_raw_tensors
                 )
-            return original_method(self, kv_cache_config, kv_cache_raw_tensors, *args, **kwargs)
+            return original_method(self, *args, **kwargs)
 
         self._mark_as_patched(_patched_reshape_kv, "reshape_kv_cache_tensors")
         setattr(GPUModelRunner, "_reshape_kv_cache_tensors", _patched_reshape_kv)
